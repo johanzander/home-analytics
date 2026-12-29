@@ -7,26 +7,42 @@ Exposes endpoints to query energy data.
 import asyncio
 import json
 from calendar import monthrange
-from datetime import datetime
+from collections.abc import Sequence
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
+import pytz
+import requests
 from fastapi import APIRouter, HTTPException, Query, Response
 from loguru import logger
 from services.influx_service import InfluxService
+from services.meter_series import MeterSeries
 
 
 # ---------------------------------------------------------------------------
 # Area definitions: maps area key → list of sensor config keys
 # For single-sensor areas, consumption = diff(sensor)
 # For composite areas (varmepump), consumption = sum of diffs
+# needs_cleaning: the sensor logs junk values, so read every raw point and clean
+# it with MeterSeries instead of sampling one reading per hour.
+# burst_kw: the sensor only reports while in use, at most at this power.
 # ---------------------------------------------------------------------------
 AREA_DEFINITIONS = {
     "gardshus": {"sensor_keys": ["gardshus"], "needs_cleaning": False},
     "salong": {"sensor_keys": ["salong"], "needs_cleaning": False},
-    "billaddning": {"sensor_keys": ["billaddning"], "needs_cleaning": False},
+    "billaddning": {"sensor_keys": ["billaddning"], "needs_cleaning": False, "burst_kw": 11.0},
     "varmepump": {"sensor_keys": ["varmepump_kompressor", "varmepump_tilsats"], "needs_cleaning": True},
+}
+
+# Heat pump breakdown: sensor config key → display name
+HEAT_PUMP_PARTS = {
+    "varmepump_kompressor_varme": "Kompressor, värme",
+    "varmepump_kompressor_varmvatten": "Kompressor, varmvatten",
+    "varmepump_tilsats_varme": "Elpatron, värme",
+    "varmepump_tilsats_varmvatten": "Elpatron, varmvatten",
 }
 
 # Canonical order for frontend display
@@ -88,6 +104,11 @@ def load_sensors_config() -> dict[str, str]:
         "electricity_price": options["sensors"].get("electricity_price", ""),
         "energy_consumption": options["sensors"].get("energy_consumption", ""),
     }
+
+
+def load_optional_sensor(key: str) -> str:
+    """Entity ID of a sensor only used for Övrigt or the heat pump breakdown."""
+    return options["sensors"].get(key) or ""
 
 
 def load_cost_config() -> dict[str, Any]:
@@ -470,6 +491,42 @@ def _enforce_monotonicity(df: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
     return df
 
 
+_LOCAL_TZ = pytz.timezone("Europe/Stockholm")
+# Upper bound on compressor or immersion heater power, used to reject junk readings.
+_HEAT_PUMP_MAX_KW = 15.0
+
+
+def _to_epoch(index: pd.DatetimeIndex) -> Any:
+    """Convert naive local timestamps to epoch seconds."""
+    local = index.tz_localize(_LOCAL_TZ, ambiguous=True, nonexistent="shift_forward")
+    return (local - pd.Timestamp(0, tz="UTC")).total_seconds().to_numpy()
+
+
+def _quarter_prices(t: np.ndarray, price: np.ndarray, hours: np.ndarray) -> np.ndarray:
+    """Price for each quarter of each hour, one row per hour.
+
+    Looked up mid-quarter, as the sensor changes up to a minute after the
+    quarter starts. Without a price the latest known one is used, or the first.
+    """
+    if len(t) == 0:
+        return np.zeros((len(hours), 4))
+    middles = hours[:, None] + np.arange(4) * 900 + 450
+    return price[np.maximum(np.searchsorted(t, middles, side="right") - 1, 0)]
+
+
+def _usage_price(
+    meters: list[MeterSeries], quarter_prices: np.ndarray, hours: np.ndarray
+) -> np.ndarray:
+    """Average price per hour, weighted by the usage in each quarter."""
+    edges = (hours[:, None] + np.arange(5) * 900).ravel()
+    usage = sum(
+        np.nan_to_num(np.diff(m.at(edges).reshape(-1, 5), axis=1)) for m in meters
+    )
+    total = usage.sum(axis=1)
+    weighted = (usage * quarter_prices).sum(axis=1) / np.where(total > 0, total, 1)
+    return np.where(total > 0, weighted, quarter_prices.mean(axis=1))
+
+
 def _compute_month_data(
     year: int, month: int, influx: InfluxService
 ) -> dict[str, Any] | None:
@@ -511,7 +568,6 @@ def _compute_month_data(
     #   2. Infrequent sensors (e.g. billaddning) need a wider window so
     #      their first/last non-NaN boundary (used for estimated flags)
     #      doesn't falsely mark early hours as estimated.
-    from datetime import timedelta
     query_start = start_date - timedelta(hours=48)
 
     sensors = load_sensors_config()
@@ -524,6 +580,53 @@ def _compute_month_data(
         if not is_current_month:
             _month_cache[key] = {"data": None, "cached_at": datetime.now()}
         return None
+
+    # Take the reading at the end of every hour from the cleaned meters. Usage
+    # during an outage is spread evenly over it. Look outside the month so
+    # outages across a month boundary are bridged.
+    meters: dict[str, MeterSeries] = {}
+    cleaned_sensor_ids: set[str] = set()
+    cleaned_estimated: dict[str, pd.Series] = {}
+    hours = _to_epoch(df.index)
+    margin_start = query_start - timedelta(days=60)
+    margin_end = min(end_date + timedelta(days=60), now)
+    meter_areas: list[tuple[str, str | None]] = [
+        (sk, area_key)
+        for area_key, area_def in AREA_DEFINITIONS.items()
+        for sk in area_def["sensor_keys"]
+    ]
+    for sk, meter_area in [*meter_areas, ("energy_consumption", None)]:
+        sensor_id = sensors[sk]
+        if not sensor_id:
+            continue
+        if meter_area:
+            series = _query_area_meter(
+                influx, meter_area, sensor_id, margin_start, margin_end, exact=True
+            )
+        else:
+            # Reports every few seconds, so the last value per quarter is exact.
+            series = influx.query_meter(
+                sensor_id, margin_start, margin_end, bucket_minutes=15
+            )
+        meters[sk] = series
+        # Each row holds the reading at the end of its hour, so that usage is
+        # priced with the hour it happened in. The hour in progress gets the
+        # latest reading.
+        times = hours + 3600
+        if len(series.t):
+            last = series.t[-1]
+            times[(hours < last) & (times > last)] = last
+        values = series.at(times)
+        if pd.isna(values).all():
+            df = df.drop(columns=[sensor_id], errors="ignore")
+            continue
+        # The heat pump's counters restart, so only its accumulated kWh is usable.
+        restarts = meter_area is not None and AREA_DEFINITIONS[meter_area]["needs_cleaning"]
+        df[sensor_id] = values if restarts else values + series.offset
+        cleaned_sensor_ids.add(sensor_id)
+        cleaned_estimated[sensor_id] = pd.Series(
+            [series.is_estimated_at(h) for h in hours], index=df.index
+        )
 
     # Determine which areas have data (all sensor keys present in df)
     area_has_data: dict[str, bool] = {}
@@ -579,6 +682,8 @@ def _compute_month_data(
                     last_valid = df.index[valid_mask][-1]
                     # Before first or after last real data point → estimated
                     estimated = estimated | (df.index < first_valid) | (df.index > last_valid)
+                    if sensor_id in cleaned_estimated:
+                        estimated = estimated | cleaned_estimated[sensor_id]
                 else:
                     # No data at all — everything is estimated
                     estimated = estimated | True
@@ -596,6 +701,9 @@ def _compute_month_data(
         sid = sensors.get(extra_key, "")
         if sid and sid in df.columns:
             df[sid] = df[sid].ffill()
+            if extra_key == "electricity_price":
+                # No price yet at the start of the period: use the first known.
+                df[sid] = df[sid].bfill()
 
     # Post-ffill validation for composite areas: if a sensor is still
     # all-NaN after ffill (no data at all), downgrade the area.
@@ -626,9 +734,12 @@ def _compute_month_data(
     # that was silent for several days and then reports the entire backlog in
     # one hour), which distort per-hour cost attribution even though the
     # monthly meter total is correct.
-    cleanable_sensor_ids = list(all_area_sensor_ids)
+    # Sensors already cleaned from raw points are left alone.
+    cleanable_sensor_ids = [
+        sid for sid in all_area_sensor_ids if sid not in cleaned_sensor_ids
+    ]
     _energy_sid = sensors.get("energy_consumption", "")
-    if _energy_sid and _energy_sid in df.columns:
+    if _energy_sid in df.columns and _energy_sid not in cleaned_sensor_ids:
         cleanable_sensor_ids.append(_energy_sid)
 
     # Track NaN counts before/after to compute data quality per area.
@@ -650,7 +761,10 @@ def _compute_month_data(
         total_cleaned = 0
         for sk in area_def["sensor_keys"]:
             sensor_id = sensors[sk]
-            if sensor_id in df.columns:
+            if sensor_id in cleaned_estimated:
+                in_month = cleaned_estimated[sensor_id].loc[start_date:]
+                total_cleaned = max(total_cleaned, int(in_month.sum()))
+            elif sensor_id in df.columns:
                 total_cleaned += post_outlier_nans.get(sensor_id, 0) - pre_outlier_nans.get(sensor_id, 0)
         if n_rows > 0:
             area_data_quality[area_key] = round(1.0 - total_cleaned / n_rows, 3)
@@ -690,8 +804,9 @@ def _compute_month_data(
         and not area_def.get("needs_cleaning")
         and len(area_def["sensor_keys"]) == 1
         and sensors[area_def["sensor_keys"][0]] in df.columns
+        and sensors[area_def["sensor_keys"][0]] not in cleaned_sensor_ids
     ]
-    if _energy_sid and _energy_sid in df.columns:
+    if _energy_sid in df.columns and _energy_sid not in cleaned_sensor_ids:
         _spread_sensors.append(_energy_sid)
     df = _spread_reporting_delays(df, _spread_sensors)
 
@@ -733,8 +848,25 @@ def _compute_month_data(
                 df[sensors[sk]].diff().clip(lower=0) for sk in area_def["sensor_keys"]
             )
 
-    # Get electricity price (already in SEK/kWh inkl moms)
-    df["price"] = df[sensors["electricity_price"]] if sensors["electricity_price"] in df.columns else 0
+    # Electricity price, already in SEK/kWh inkl moms and since October 2025 set
+    # per quarter. "price" is the plain hourly average, for display and övrigt.
+    # Each area gets its own hourly price, weighted by when it used electricity.
+    quarter_prices = np.zeros((len(df), 4))
+    if sensors["electricity_price"] in df.columns:
+        quarter_prices = _quarter_prices(
+            *influx.query_points(sensors["electricity_price"], margin_start, margin_end),
+            hours,
+        )
+    df["price"] = quarter_prices.mean(axis=1)
+    for area_key, area_def in AREA_DEFINITIONS.items():
+        if area_has_data[area_key]:
+            df[f"{area_key}_price"] = _usage_price(
+                [meters[sk] for sk in area_def["sensor_keys"]], quarter_prices, hours
+            )
+    if "energy_consumption" in meters:
+        df["total_price"] = _usage_price(
+            [meters["energy_consumption"]], quarter_prices, hours
+        )
 
     # Load cost configuration
     cost_config = load_cost_config()
@@ -748,34 +880,15 @@ def _compute_month_data(
         if f"{area_key}_consumption" not in df.columns:
             continue
         df[f"{area_key}_spot"] = df[f"{area_key}_consumption"] * (
-            df["price"] - tibber_markup_per_kwh_ex_moms * (1 + moms_rate)
+            df[f"{area_key}_price"] - tibber_markup_per_kwh_ex_moms * (1 + moms_rate)
         )
         df[f"{area_key}_markup"] = (
             df[f"{area_key}_consumption"] * tibber_markup_per_kwh_ex_moms * (1 + moms_rate)
         )
         df[f"{area_key}_cost"] = df[f"{area_key}_spot"] + df[f"{area_key}_markup"]
 
-    # Compute "övrigt" (uncategorized) = total energy consumption - sum of area consumptions.
-    # Must happen BEFORE the trim so that diff() at 00:00 has a previous row.
-    energy_sensor_id = sensors.get("energy_consumption", "")
-    if energy_sensor_id and energy_sensor_id in df.columns:
-        energy_diffs = df[energy_sensor_id].diff().clip(lower=0)
-        area_sum = sum(
-            df[f"{area_key}_consumption"]
-            for area_key in AREA_DEFINITIONS
-            if f"{area_key}_consumption" in df.columns
-        )
-        df["ovrigt_consumption"] = (energy_diffs - area_sum).clip(lower=0)
-        df["ovrigt_spot"] = df["ovrigt_consumption"] * (
-            df["price"] - tibber_markup_per_kwh_ex_moms * (1 + moms_rate)
-        )
-        df["ovrigt_markup"] = (
-            df["ovrigt_consumption"] * tibber_markup_per_kwh_ex_moms * (1 + moms_rate)
-        )
-        df["ovrigt_cost"] = df["ovrigt_spot"] + df["ovrigt_markup"]
-        area_has_data["ovrigt"] = True
-    else:
-        area_has_data["ovrigt"] = False
+    if _energy_sid in df.columns:
+        df["total_consumption"] = df[_energy_sid].diff().clip(lower=0)
 
     # Trim the extra pre-month hours now that all diffs have been computed.
     # Also trim area_estimated to match.
@@ -822,31 +935,6 @@ def _compute_month_data(
                 f"Normalized {area_key}: {hourly_sum:.1f} → {meter_diff:.1f} kWh (×{scale:.4f})"
             )
 
-    # Recompute övrigt after normalization
-    if area_has_data.get("ovrigt"):
-        energy_diffs_trimmed = df[energy_sensor_id].diff().clip(lower=0)
-        # First hour's diff is NaN after trim — use the pre-computed value
-        if pd.isna(energy_diffs_trimmed.iloc[0]) and "ovrigt_consumption" in df.columns:
-            energy_diffs_trimmed.iloc[0] = df["ovrigt_consumption"].iloc[0] + sum(
-                df[f"{ak}_consumption"].iloc[0]
-                for ak in AREA_DEFINITIONS
-                if f"{ak}_consumption" in df.columns
-            )
-        area_sum = sum(
-            df[f"{ak}_consumption"]
-            for ak in AREA_DEFINITIONS
-            if f"{ak}_consumption" in df.columns
-        )
-        df["ovrigt_consumption"] = (energy_diffs_trimmed - area_sum).clip(lower=0)
-        df["ovrigt_spot"] = df["ovrigt_consumption"] * (
-            df["price"] - tibber_markup_per_kwh_ex_moms * (1 + moms_rate)
-        )
-        df["ovrigt_markup"] = (
-            df["ovrigt_consumption"] * tibber_markup_per_kwh_ex_moms * (1 + moms_rate)
-        )
-        df["ovrigt_cost"] = df["ovrigt_spot"] + df["ovrigt_markup"]
-        area_estimated["ovrigt"] = pd.Series(False, index=df.index)
-
     # Calculate per-area invoices (using normalized data)
     area_invoices: dict[str, dict] = {}
     for area_key in AREA_DEFINITIONS:
@@ -860,6 +948,20 @@ def _compute_month_data(
             area_key=area_key,
             cost_config=cost_config,
         )
+
+    # Övrigt: what the house used beyond the measured areas. Only the monthly
+    # sum is known. Hour by hour the battery and meters that report late would
+    # dominate, so it is spread evenly over the month and marked as estimated.
+    monthly_cells = _monthly_cells(influx, meters, year, month, now)
+    other = monthly_cells["ovrigt"]
+    area_has_data["ovrigt"] = other is not None
+    if other is not None:
+        df["ovrigt_consumption"] = other["kwh"] / len(df)
+        markup = tibber_markup_per_kwh_ex_moms * (1 + moms_rate)
+        df["ovrigt_spot"] = df["ovrigt_consumption"] * (df["price"] - markup)
+        df["ovrigt_markup"] = df["ovrigt_consumption"] * markup
+        df["ovrigt_cost"] = df["ovrigt_spot"] + df["ovrigt_markup"]
+        area_estimated["ovrigt"] = pd.Series(True, index=df.index)
 
     # Add övrigt to invoices
     if area_has_data.get("ovrigt"):
@@ -884,6 +986,7 @@ def _compute_month_data(
         "area_estimated": area_estimated,
         "area_has_data": area_has_data,
         "area_data_quality": area_data_quality,
+        "monthly_cells": monthly_cells,
     }
 
     # Store in cache
@@ -933,6 +1036,7 @@ async def clear_cache() -> dict:
     """Clear the in-memory month data cache."""
     count = len(_month_cache)
     _month_cache.clear()
+    _compare_cache.clear()
     logger.info(f"Cleared {count} cached month entries")
     return {"cleared": count}
 
@@ -1035,10 +1139,9 @@ async def get_monthly_report(
     energy_sensor_id = sensors.get("energy_consumption", "")
     has_energy_sensor = bool(energy_sensor_id) and energy_sensor_id in df.columns
     if has_energy_sensor:
-        energy_first = df[energy_sensor_id].iloc[0]
-        energy_last = df[energy_sensor_id].iloc[-1]
-        energy_total_kwh = energy_last - energy_first
-        energy_diffs = df[energy_sensor_id].diff().clip(lower=0)
+        energy_diffs = df["total_consumption"]
+        energy_price = df["total_price"]
+        energy_total_kwh = float(energy_diffs.sum())
     else:
         logger.warning(
             f"energy_consumption sensor '{energy_sensor_id}' absent from data; "
@@ -1051,8 +1154,9 @@ async def get_monthly_report(
         ]
         energy_diffs = sum(df[c] for c in area_cons_cols) if area_cons_cols else pd.Series(0.0, index=df.index)
         energy_total_kwh = float(energy_diffs.sum())
+        energy_price = df["price"]
     energy_total_spot = (
-        (df["price"] - tibber_markup_per_kwh_ex_moms * (1 + moms_rate))
+        (energy_price - tibber_markup_per_kwh_ex_moms * (1 + moms_rate))
         * energy_diffs
     ).sum()
     energy_total_markup = (
@@ -1063,7 +1167,7 @@ async def get_monthly_report(
 
     # Calculate average spot price (ex moms) based on energy diffs
     valid = energy_diffs > 0
-    spot_per_hour = (df["price"] - tibber_markup_per_kwh_ex_moms * (1 + moms_rate)) / (
+    spot_per_hour = (energy_price - tibber_markup_per_kwh_ex_moms * (1 + moms_rate)) / (
         1 + moms_rate
     )
     weighted_spot_sum = (spot_per_hour[valid] * energy_diffs[valid]).sum()
@@ -1170,6 +1274,10 @@ async def get_monthly_report(
         round(avg_spot_ex_moms * 100, 1) if avg_spot_ex_moms is not None else None
     )
 
+    reported = {key: inv["consumption_kwh"] for key, inv in area_invoices.items()}
+    if has_energy_sensor:
+        reported["totalt"] = energy_total_kwh
+
     # Expose E.ON rates for frontend display
     eon_rates = {
         "overforingsavgift_per_kwh": utility_operator.get("overforingsavgift_per_kwh"),
@@ -1197,7 +1305,224 @@ async def get_monthly_report(
         "average_spot_ore_per_kwh": avg_spot_ore_per_kwh,
         "eon_rates": eon_rates,
         "area_data_quality": area_data_quality,
+        "estimates": {
+            key: _report_estimate(cell, reported[key])
+            for key, cell in computed["monthly_cells"].items()
+            if cell is not None and key in reported
+        },
     }
+
+
+# Cleaned meters for the comparison view: (first year, last year) → (cached at, data)
+_compare_cache: dict[tuple[int, int], tuple[datetime, dict]] = {}
+
+
+def _query_area_meter(
+    influx: InfluxService,
+    area_key: str,
+    sensor_id: str,
+    start: datetime,
+    end: datetime,
+    exact: bool = False,
+) -> MeterSeries:
+    """Query one meter of an area.
+
+    exact: use every logged point, for correct usage hour by hour. Sensors that
+    log junk or only report while in use always need it.
+    """
+    area_def = AREA_DEFINITIONS[area_key]
+    needs_cleaning, burst_kw = area_def["needs_cleaning"], area_def.get("burst_kw")
+    return influx.query_meter(
+        sensor_id,
+        start,
+        end,
+        max_kw=_HEAT_PUMP_MAX_KW if needs_cleaning else 25.0,
+        raw=exact or needs_cleaning or burst_kw is not None,
+        burst_kw=burst_kw,
+    )
+
+
+def _query_supply_meters(
+    influx: InfluxService,
+    start: datetime,
+    end: datetime,
+    bought_meter: MeterSeries | None = None,
+) -> tuple[list[MeterSeries], list[MeterSeries]]:
+    """Meters that add to and subtract from what the house used.
+
+    House = bought + solar - exported. The battery is left out: over a month it
+    only moves energy between hours. Its counters are also unreliable, showing
+    700 kWh more out than in during winter 2024-25.
+    """
+    def query(sensor_id: str) -> list[MeterSeries]:
+        return [influx.query_meter(sensor_id, start, end)] if sensor_id else []
+
+    if bought_meter is not None:
+        bought = [bought_meter]
+    else:
+        bought = query(load_sensors_config()["energy_consumption"])
+    solar = query(load_optional_sensor("solar_production"))
+    export = query(load_optional_sensor("grid_export"))
+    return (bought + solar if bought else []), export
+
+
+def _monthly_cells(
+    influx: InfluxService,
+    meters: dict[str, MeterSeries],
+    year: int,
+    month: int,
+    now: datetime,
+) -> dict[str, dict | None]:
+    """Consumption for one month per area, plus "totalt" (bought) and "ovrigt".
+
+    An entry is None if any meter it depends on lacks data.
+    """
+    # Margin on both sides so outages across a month boundary are bridged.
+    start = datetime(year, month, 1) - timedelta(days=60)
+    end = min(datetime(year, month, 1) + timedelta(days=91), now)
+    supply, export = _query_supply_meters(
+        influx, start, end, meters.get("energy_consumption")
+    )
+    area_meters = {
+        area_key: [meters[sk] for sk in area_def["sensor_keys"] if sk in meters]
+        for area_key, area_def in AREA_DEFINITIONS.items()
+    }
+    measured = [m for group in area_meters.values() for m in group]
+    return {
+        "totalt": _monthly_consumption(supply[:1], year, month, now),
+        **{
+            area_key: _monthly_consumption(group, year, month, now)
+            for area_key, group in area_meters.items()
+        },
+        "ovrigt": _monthly_consumption(
+            supply, year, month, now, subtract=export + measured
+        ),
+    }
+
+
+def _report_estimate(cell: dict, reported_kwh: float) -> dict[str, float]:
+    """Split the estimated usage into what the monthly report includes and lacks.
+
+    The report leaves out usage during an outage across a month boundary for
+    some meters, so the estimate is not always part of the reported kWh.
+    """
+    estimated = cell["estimated_kwh"]
+    missing = min(max(cell["kwh"] - reported_kwh, 0.0), estimated)
+    return {
+        "estimated_kwh": round(estimated - missing, 1),
+        "missing_kwh": round(missing, 1),
+    }
+
+
+def _monthly_consumption(
+    meters: list[MeterSeries],
+    year: int,
+    month: int,
+    now: datetime,
+    subtract: Sequence[MeterSeries] = (),
+) -> dict | None:
+    """Consumption for one month, or None if any of the meters lacks data."""
+    start = datetime(year, month, 1)
+    end = datetime(year + month // 12, month % 12 + 1, 1)
+    if start > now:
+        return None
+    t0, t1 = _to_epoch(pd.DatetimeIndex([start, end]))
+    if not meters:
+        return None
+    kwh = 0.0
+    for sign, group in ((1, meters), (-1, subtract)):
+        for meter in group:
+            part = meter.consumption(t0, t1)
+            if part is None:
+                return None
+            kwh += sign * part
+    kwh = max(kwh, 0.0)
+    estimated = sum(m.estimated_kwh(t0, t1) for m in [*meters, *subtract])
+    # Without readings around a month boundary the split between the months is
+    # an estimate, although their sum is measured.
+    return {
+        "kwh": round(kwh, 1),
+        "estimated_kwh": round(min(estimated, kwh), 1),
+        "ongoing": end > now,
+    }
+
+
+@router.get("/report/compare")
+def get_comparison_report(
+    start_year: int = Query(..., ge=2020, le=2100),
+    end_year: int = Query(..., ge=2020, le=2100),
+) -> dict:
+    """Monthly kWh per area for a range of years, for year-over-year comparison."""
+    if not 0 <= end_year - start_year <= 4:
+        raise HTTPException(status_code=400, detail="Range must be 1 to 5 years")
+
+    now = datetime.now()
+    cache_key = (start_year, end_year)
+    if cache_key in _compare_cache:
+        cached_at, data = _compare_cache[cache_key]
+        if (now - cached_at).total_seconds() < _CURRENT_MONTH_TTL_SECONDS:
+            return data
+
+    influx = get_influx_service()
+    sensors = load_sensors_config()
+    area_names = load_cost_config()["areas"]
+    # Margin on both sides so outages across a year boundary are bridged.
+    query_start = datetime(start_year, 1, 1) - timedelta(days=60)
+    query_end = min(datetime(end_year + 1, 1, 1) + timedelta(days=60), now)
+
+    def monthly(meters: list[MeterSeries], subtract: Sequence[MeterSeries] = ()) -> dict:
+        return {
+            str(y): [
+                _monthly_consumption(meters, y, m, now, subtract) for m in range(1, 13)
+            ]
+            for y in range(start_year, end_year + 1)
+        }
+
+    try:
+        supply, export = _query_supply_meters(influx, query_start, query_end)
+        area_meters = {
+            key: [
+                _query_area_meter(influx, key, sensors[sk], query_start, query_end)
+                for sk in d["sensor_keys"]
+            ]
+            for key, d in AREA_DEFINITIONS.items()
+            if all(sensors[sk] for sk in d["sensor_keys"])
+        }
+        part_ids = {key: load_optional_sensor(key) for key in HEAT_PUMP_PARTS}
+        part_meters = {
+            key: _query_area_meter(influx, "varmepump", sid, query_start, query_end)
+            for key, sid in part_ids.items()
+            if all(part_ids.values())
+        }
+    except (requests.RequestException, ValueError) as e:
+        logger.error(f"Comparison query failed: {e}")
+        raise HTTPException(
+            status_code=502, detail="Kunde inte läsa mätdata från InfluxDB"
+        ) from e
+
+    areas: list[dict[str, Any]] = []
+    if supply:
+        areas.append(
+            {"key": "totalt", "name": "Totalt (köpt el)", "years": monthly(supply[:1])}
+        )
+    for key, meters in area_meters.items():
+        areas.append({"key": key, "name": area_names[key]["name"], "years": monthly(meters)})
+        if key == "varmepump" and part_meters:
+            areas[-1]["parts"] = [
+                {"key": pk, "name": HEAT_PUMP_PARTS[pk], "years": monthly([m])}
+                for pk, m in part_meters.items()
+            ]
+    if supply:
+        measured = [m for meters in area_meters.values() for m in meters]
+        areas.append({
+            "key": "ovrigt",
+            "name": "Övrigt",
+            "years": monthly(supply, subtract=export + measured),
+        })
+
+    result = {"years": list(range(start_year, end_year + 1)), "areas": areas}
+    _compare_cache[cache_key] = (now, result)
+    return result
 
 
 @router.get("/report/invoice")
@@ -1271,7 +1596,10 @@ async def get_invoice_report(
             # consumption adds up to the meter total. Just use the invoice directly.
             total_cost = area_inv["total_inkl_moms"]
             cost_per_kwh = round(total_cost / consumption, 2) if consumption > 0 else 0
+            cell = computed["monthly_cells"].get(area)
+            estimated = cell["estimated_kwh"] if cell else 0.0
         else:
+            estimated = 0.0
             consumption = None
             total_cost = None
             cost_per_kwh = None
@@ -1284,6 +1612,7 @@ async def get_invoice_report(
             "period_end": f"{y}-{m:02d}-{last_day}",
             "meter_reading_kwh": reading,
             "consumption_kwh": consumption,
+            "estimated_kwh": estimated,
             "cost_per_kwh": cost_per_kwh,
             "eon_abonnemang_sek": round(eon_abonnemang_inkl_moms, 2) if has_eon_abonnemang and consumption else None,
             "total_cost_sek": total_cost,

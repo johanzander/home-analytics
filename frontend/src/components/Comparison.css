@@ -1,0 +1,41 @@
+.compare-areas { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 20px; }
+.compare-areas button {
+  padding: 8px 16px; border: 1px solid var(--border-medium); border-radius: 8px;
+  background: var(--surface-elevated); color: var(--text-secondary); font-size: 0.925rem; cursor: pointer;
+}
+.compare-areas button:hover { background: var(--table-row-hover); }
+.compare-areas button.active { background: var(--accent-hover); border-color: var(--accent-hover); color: #fff; }
+
+.compare-card {
+  padding: 24px; background: var(--surface-elevated); border: 1px solid var(--border-light);
+  border-radius: 12px; box-shadow: var(--shadow-sm);
+}
+.compare-card-header { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
+.compare-card-header h3 { margin: 0; }
+.compare-legend { display: flex; gap: 16px; font-size: 0.875rem; color: var(--text-secondary); }
+.compare-swatch { display: inline-block; width: 10px; height: 10px; margin-right: 6px; border-radius: 2px; }
+
+.compare-chart-wrapper { overflow-x: auto; }
+.compare-chart { position: relative; min-width: 720px; }
+.compare-chart svg { display: block; width: 100%; height: auto; }
+.compare-chart text { fill: var(--text-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.compare-grid { stroke: var(--border-light); stroke-width: 1; }
+.compare-hover { fill: var(--surface-hover); }
+.compare-tooltip {
+  position: absolute; top: 0; padding: 10px 12px; pointer-events: none; white-space: nowrap;
+  background: var(--surface-elevated); border: 1px solid var(--border-medium); border-radius: 8px;
+  box-shadow: var(--shadow-md); font-size: 0.85rem;
+}
+
+.compare-table-wrapper { margin-top: 24px; overflow-x: auto; }
+.compare-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.compare-table th, .compare-table td { padding: 8px 12px; text-align: right; border-bottom: 1px solid var(--table-border); }
+.compare-table th:first-child, .compare-table td:first-child { text-align: left; }
+.compare-table th { background: var(--table-header); font-weight: 600; }
+.compare-table tfoot td { font-weight: 600; border-bottom: none; }
+.compare-notes { margin: 16px 0 0; font-size: 0.85rem; color: var(--text-muted); }
+.compare-estimate { font-size: 0.75rem; font-weight: 400; color: var(--text-muted); }
+.compare-card + .compare-card { margin-top: 24px; }
+.compare-years { margin-bottom: 0; }
+.compare-card > .compare-legend { flex-wrap: wrap; margin-bottom: 12px; }
+.compare-tooltip-total { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border-light); font-weight: 600; }

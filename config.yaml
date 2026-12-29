@@ -32,6 +32,12 @@ options:
     billaddning: "sensor.zap263668_energy_meter"
     varmepump_kompressor: "sensor.compr_consump_tot"
     varmepump_tilsats: "sensor.aux_consumption_tot"
+    varmepump_kompressor_varme: "sensor.compr_cons_heating"
+    varmepump_kompressor_varmvatten: "sensor.compr_cons_hotwat"
+    varmepump_tilsats_varme: "sensor.aux_cons_heating"
+    varmepump_tilsats_varmvatten: "sensor.aux_cons_hot_water"
+    solar_production: "sensor.rkm0d7n04x_lifetime_total_solar_energy"
+    grid_export: "sensor.last_meter_production_gustavsgatan_32a"
   cost:
     areas:
       gardshus:
@@ -70,6 +76,12 @@ schema:
     billaddning: str
     varmepump_kompressor: str
     varmepump_tilsats: str
+    varmepump_kompressor_varme: str?
+    varmepump_kompressor_varmvatten: str?
+    varmepump_tilsats_varme: str?
+    varmepump_tilsats_varmvatten: str?
+    solar_production: str?
+    grid_export: str?
   cost:
     areas:
       gardshus:

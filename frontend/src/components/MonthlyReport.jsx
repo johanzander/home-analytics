@@ -86,6 +86,17 @@ function MonthlyReport() {
   const areaOrder = report?.area_order || DEFAULT_AREA_ORDER;
   const areaNames = report?.area_names || DEFAULT_AREA_NAMES;
   const areaDataQuality = report?.area_data_quality || {};
+  const estimateNote = (key) => {
+    const { estimated_kwh = 0, missing_kwh = 0 } = report?.estimates?.[key] || {};
+    const upTo = key === 'ovrigt' ? 'högst ' : '';
+    return (
+      <>
+        {estimated_kwh >= 1 && <span className="estimate-note">varav {upTo}{formatNumber(estimated_kwh, 0)} uppskattat</span>}
+        {missing_kwh >= 1 && <span className="estimate-note missing">ca {formatNumber(missing_kwh, 0)} saknas</span>}
+      </>
+    );
+  };
+  const estimates = Object.values(report?.estimates || {});
   const colSpanAll = 2 + areaOrder.length; // label + total + areas
 
   return (
@@ -178,11 +189,11 @@ function MonthlyReport() {
                         <span className="row-label">Förbrukning</span>
                         <span className="row-unit">kWh</span>
                       </td>
-                      <td className="col-total">{formatNumber(report.total.consumption_kwh, 2)} <span className="cell-unit">kWh</span></td>
+                      <td className="col-total">{formatNumber(report.total.consumption_kwh, 2)} <span className="cell-unit">kWh</span>{estimateNote('totalt')}</td>
                       {areaOrder.map(area => (
                         <td key={area} className={`col-${area}`}>
                           {report.areas[area] ? (
-                            <>{formatNumber(report.areas[area].consumption_kwh, 2)} <span className="cell-unit">kWh</span></>
+                            <>{formatNumber(report.areas[area].consumption_kwh, 2)} <span className="cell-unit">kWh</span>{estimateNote(area)}</>
                           ) : '-'}
                         </td>
                       ))}
@@ -378,6 +389,13 @@ function MonthlyReport() {
                   </tfoot>
                 </table>
               </div>
+
+              {estimates.some(e => e.estimated_kwh >= 1 || e.missing_kwh >= 1) && (
+                <p className="estimate-explanation">
+                  Mätvärden saknas runt ett månadsskifte, så fördelningen mellan månaderna är beräknad.
+                  {estimates.some(e => e.missing_kwh >= 1) && ' Det som saknas ingår inte i månadens förbrukning eller kostnad ovan.'}
+                </p>
+              )}
 
               {report.average_price_sek_kwh && (
                 <div className="invoice-footer">
