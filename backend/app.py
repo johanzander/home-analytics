@@ -72,6 +72,11 @@ if os.path.exists(assets_directory):
     app.mount("/assets", StaticFiles(directory=assets_directory), name="assets")
 
 
+# index.html names asset files that change with every build. Without this the
+# browser may keep showing the previous version after an update.
+_INDEX_HEADERS = {"Cache-Control": "no-cache, no-store, must-revalidate"}
+
+
 # Handle root path
 @app.get("/", response_model=None)
 async def root() -> FileResponse | HTMLResponse:
@@ -79,14 +84,14 @@ async def root() -> FileResponse | HTMLResponse:
     # Check production path first
     frontend_path = "/app/frontend/index.html"
     if os.path.exists(frontend_path):
-        return FileResponse(frontend_path)
+        return FileResponse(frontend_path, headers=_INDEX_HEADERS)
 
     # Check development path
     dev_path = os.path.join(
         os.path.dirname(__file__), "..", "frontend", "dist", "index.html"
     )
     if os.path.exists(dev_path):
-        return FileResponse(dev_path)
+        return FileResponse(dev_path, headers=_INDEX_HEADERS)
 
     # Fallback for development when frontend isn't built
     return HTMLResponse("""
