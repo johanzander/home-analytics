@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import MonthlyReport from './components/MonthlyReport';
+import Comparison from './components/Comparison';
 import Invoice from './components/Invoice';
 import './App.css';
 
@@ -34,6 +35,12 @@ function App() {
               Månadsrapport
             </button>
             <button
+              className={`nav-link ${view === 'compare' ? 'active' : ''}`}
+              onClick={() => setView('compare')}
+            >
+              Jämförelse
+            </button>
+            <button
               className={`nav-link ${view === 'invoice' ? 'active' : ''}`}
               onClick={() => setView('invoice')}
             >
@@ -46,6 +53,7 @@ function App() {
       {/* Main Content */}
       <main className="main-content">
         {view === 'report' && <MonthlyReport />}
+        {view === 'compare' && <Comparison />}
         {view === 'invoice' && <Invoice />}
       </main>
     </div>

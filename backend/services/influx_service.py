@@ -11,11 +11,14 @@ Based on patterns from reference/misc/fluxQueryServer.py
 from datetime import datetime, timedelta
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import pytz
 import requests
 from dotenv import load_dotenv
 from loguru import logger
+
+from services.meter_series import MeterSeries
 
 
 class InfluxService:
@@ -229,6 +232,64 @@ class InfluxService:
         )
 
         return result
+
+    def query_meter(
+        self,
+        entity_id: str,
+        start: datetime,
+        end: datetime,
+        max_kw: float = 25.0,
+        raw: bool = False,
+        bucket_minutes: int = 60,
+        burst_kw: float | None = None,
+    ) -> MeterSeries:
+        """
+        Query a cumulative meter and return it cleaned.
+
+        raw=True reads every logged point, needed for sensors that log junk
+        values or when the exact time of each reading matters. Otherwise the
+        last reading of each bucket is used, which is much cheaper for meters
+        that report every few seconds.
+        """
+        if raw:
+            t, v = self.query_points(entity_id, start, end)
+        else:
+            t, v = self.query_points(entity_id, start, end, bucket_minutes)
+            # Buckets are stamped with their start; the reading is from the end.
+            t = np.minimum(t + bucket_minutes * 60, datetime.now().timestamp())
+        return MeterSeries.from_points(t, v, max_kw, burst_kw)
+
+    def query_points(
+        self,
+        entity_id: str,
+        start: datetime,
+        end: datetime,
+        bucket_minutes: int | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Logged points (epoch seconds, value), or the last one per bucket."""
+        start_utc, end_utc = self._to_utc_str(start), self._to_utc_str(end)
+        field = 'last("value")' if bucket_minutes else '"value"'
+        group = f" GROUP BY time({bucket_minutes}m) FILL(none)" if bucket_minutes else ""
+        response = requests.get(
+            url=self.influx_url,
+            auth=self.auth,
+            params={
+                "db": self.influx_db,
+                "q": f'SELECT {field} FROM "{entity_id}" '
+                f"WHERE time >= '{start_utc}' AND time < '{end_utc}'{group}",
+                "epoch": "ms",
+            },
+            timeout=60,
+        )
+        response.raise_for_status()
+        result = response.json()["results"][0]
+        if "error" in result:
+            raise ValueError(f"InfluxDB error for {entity_id}: {result['error']}")
+        rows = result.get("series", [{"values": []}])[0]["values"]
+        rows = [r for r in rows if r[1] is not None]
+        t = np.array([r[0] for r in rows], dtype=float) / 1000
+        v = np.array([r[1] for r in rows], dtype=float)
+        return t, v
 
     def query_specific_sensors(
         self, start_date: datetime, end_date: datetime, sensor_list: list[str]

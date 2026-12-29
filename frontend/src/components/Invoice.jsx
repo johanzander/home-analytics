@@ -205,7 +205,10 @@ function Invoice() {
                     <tr key={`${row.year}-${row.month}`}>
                       <td className="col-period">{row.period_label}</td>
                       <td className="col-numeric">{formatNumber(row.meter_reading_kwh)}</td>
-                      <td className="col-numeric">{formatNumber(row.consumption_kwh)}</td>
+                      <td className="col-numeric">
+                        {formatNumber(row.consumption_kwh)}
+                        {row.estimated_kwh >= 1 && <span className="estimate-note">varav {formatNumber(row.estimated_kwh, 0)} uppskattat</span>}
+                      </td>
                       <td className="col-numeric">{formatNumber(row.cost_per_kwh, 2)}</td>
                       {hasEon && (
                         <td className="col-numeric col-eon-abon">{formatCurrency(row.eon_abonnemang_sek)}</td>
@@ -228,6 +231,13 @@ function Invoice() {
                 </tfoot>
               </table>
             </div>
+
+            {data.invoice_months.some(row => row.estimated_kwh >= 1) && (
+              <p className="estimate-explanation">
+                Mätvärden saknas runt ett månadsskifte, så avläsningen då och fördelningen mellan månaderna är
+                beräknad. Den sammanlagda förbrukningen är uppmätt. Noteringen visas inte i PDF:en.
+              </p>
+            )}
 
             {showPdfForm && (
               <InvoicePdfForm invoiceData={data} />
