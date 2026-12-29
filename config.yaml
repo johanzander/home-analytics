@@ -1,7 +1,8 @@
 name: "HomeAnalytics Add-on"
 description: "A Home Assistant Add-on for home energy consumption and cost analytics"
-version: "0.3.1"
+version: "0.3.2"
 slug: "home-analytics"
+image: "ghcr.io/johanzander/home-analytics-{arch}"
 init: false
 arch:
   - aarch64
